@@ -71,7 +71,12 @@ jobs:
         # Mirrors URFAVF3MBOY's build-linux72.yml: DTS, patches/*.patch, panel driver,
         # drivers/oculus, drivers/android -> drivers/misc/q2android, camera -> techpack/camera.
         # Also copies upstream's hollywood.config into arch/arm64/configs/.
-        run: ./linux72/tools/apply_upstream_layer.sh "$PWD/linux" "$PWD/upstream"
+        #
+        # NOTE: invoked by absolute path on purpose. The script's last step does
+        #   (cd $L && patch … < "$(dirname "$0")/../patches/camera-sensor-pinctrl.patch")
+        # and the redirect is opened after the cd, so a relative $0 makes that path resolve
+        # inside the kernel tree instead of this repo.
+        run: "$PWD/linux72/tools/apply_upstream_layer.sh" "$PWD/linux" "$PWD/upstream"
 
       - name: Apply kexec patch
         run: git -C linux apply --recount --verbose "$PWD/linux72/patches/kexec-over-upstream.patch"
