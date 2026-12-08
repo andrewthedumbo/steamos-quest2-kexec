@@ -1,0 +1,199 @@
+name: build-kexec72
+
+# Linux 7.2 kexec target for the locked Quest 2.
+#
+# Three-layer composite, following linux72/NOTES.md ("Recipe (all scripted)"):
+#   1. base   github.com/overpressure/linux        @ pinned commit
+#   2. layer  URFAVF3MBOY/quest2-steamos           kernel/linux72  (via linux72/tools/apply_upstream_layer.sh)
+#   3. kexec  linux72/patches/kexec-over-upstream.patch
+# then copy the kexec DTS, hollywood-kexec.config and the PM8150L LCDB driver.
+#
+# Config: gabe_defconfig + hollywood.config + hollywood-kexec.config, verified line-by-line
+# afterwards so a silently-dropped option fails the run instead of producing a kernel that
+# boots without, say, BLK_DEV_NBD or the EC gadget.
+#
+# Produces: Image, sm8250-oculus-hollywood-kexec.dtb, boot-<base>-fan.dtb claim DTBs,
+#           stage1.cpio.gz, and the .config used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux_commit:
+        description: "overpressure/linux commit"
+        default: "a47ef53148a9bcf3e46156bfd15cfaad4b5058cd"
+      upstream_ref:
+        description: "URFAVF3MBOY/quest2-steamos ref for the kernel/linux72 layer"
+        default: "main"
+  push:
+    paths:
+      - "linux72/**"
+      - ".github/workflows/build-kexec72.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      LINUX_COMMIT: ${{ inputs.linux_commit || 'a47ef53148a9bcf3e46156bfd15cfaad4b5058cd' }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+      UPSTREAM_REPO: https://github.com/URFAVF3MBOY/quest2-steamos.git
+      BASE_REPO: https://github.com/overpressure/linux.git
+      DTB: sm8250-oculus-hollywood-kexec
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu bc bison flex \
+            libssl-dev libelf-dev dwarves cpio device-tree-compiler kmod python3 file ccache curl
+
+      - name: Base kernel tree
+        run: |
+          mkdir linux && cd linux
+          git init -q
+          git remote add origin "$BASE_REPO"
+          git fetch -q --depth 1 origin "$LINUX_COMMIT"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Upstream layer repo
+        run: git clone -q --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" upstream
+
+      - name: Apply upstream layer
+        # Mirrors URFAVF3MBOY's build-linux72.yml: DTS, patches/*.patch, panel driver,
+        # drivers/oculus, drivers/android -> drivers/misc/q2android, camera -> techpack/camera.
+        # Also copies upstream's hollywood.config into arch/arm64/configs/.
+        run: ./linux72/tools/apply_upstream_layer.sh "$PWD/linux" "$PWD/upstream"
+
+      - name: Apply kexec patch
+        run: git -C linux apply --recount --verbose "$PWD/linux72/patches/kexec-over-upstream.patch"
+
+      - name: Install kexec DTS, config fragment and LCDB driver
+        run: |
+          set -e
+          Q=linux/arch/arm64/boot/dts/qcom
+          cp linux72/dts/$DTB.dts "$Q/"
+          # NOTES' recipe does not register this dtb (kexec-over-upstream.patch does not touch
+          # the dts Makefile), but make_claim_dtbs.sh needs the built .dtb as its input.
+          grep -q "$DTB.dtb" "$Q/Makefile" || echo "dtb-\$(CONFIG_ARCH_QCOM) += $DTB.dtb" >> "$Q/Makefile"
+          grep -q "$DTB.dtb" "$Q/Makefile"
+          cp linux72/hollywood-kexec.config linux/arch/arm64/configs/
+          # kexec-over-upstream.patch adds the Kconfig/Makefile entry for this driver.
+          cp linux72/drivers/qcom-pm8150l-lcdb.c linux/drivers/regulator/
+          ls -l "$Q/$DTB.dts" linux/arch/arm64/configs/hollywood-kexec.config linux/drivers/regulator/qcom-pm8150l-lcdb.c
+
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-kexec72-${{ env.LINUX_COMMIT }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-kexec72-${{ env.LINUX_COMMIT }}-
+            ccache-kexec72-
+
+      - name: Configure
+        run: |
+          set -e
+          cd linux
+          M="make O=../out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
+          mkdir -p ../out
+          cp arch/arm64/configs/gabe_defconfig ../out/.config
+          for frag in arch/arm64/configs/hollywood.config arch/arm64/configs/hollywood-kexec.config; do
+            echo "merging $frag"
+            scripts/kconfig/merge_config.sh -m -O ../out ../out/.config "$frag" >/dev/null
+          done
+          $M olddefconfig >/dev/null
+
+          # Fail the run if any positively-assigned option did not survive olddefconfig.
+          # "# CONFIG_FOO is not set" lines are skipped: they are not assignments.
+          bad=0
+          for frag in arch/arm64/configs/hollywood.config arch/arm64/configs/hollywood-kexec.config; do
+            while IFS= read -r line; do
+              case $line in
+              CONFIG_*=*)
+                grep -qxF "$line" ../out/.config || { echo "NOT APPLIED ($frag): $line"; bad=1; } ;;
+              esac
+            done < "$frag"
+          done
+          if [ "$bad" -ne 0 ]; then
+            echo "--- one or more config options were dropped; see above ---"
+            exit 1
+          fi
+          echo "all config options applied"
+
+      - name: Build Image and DTB
+        shell: bash
+        run: |
+          cd linux
+          set +e
+          make O=../out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="ccache aarch64-linux-gnu-gcc" -j"$(nproc)" -k \
+            Image "qcom/$DTB.dtb" 2>&1 | tee ../kernel-build.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "=================== UNIQUE ERRORS ==================="
+            grep -E "error:|\*\*\* \[|undefined reference|No such file" ../kernel-build.log | sort -u | head -80
+            exit 1
+          fi
+          ls -l ../out/arch/arm64/boot/Image "../out/arch/arm64/boot/dts/qcom/$DTB.dtb"
+
+      - name: Stage 1 ramdisk
+        run: |
+          set -e
+          A=https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64
+          f=$(curl -fsSL "$A/" | grep -o 'busybox-static-[0-9][^"]*\.apk' | head -n 1)
+          echo "busybox: $f"
+          curl -fsSL -o bb.apk "$A/$f"
+          mkdir bb && tar -xzf bb.apk -C bb 2>/dev/null || true
+          mkdir -p rd/bin
+          cp bb/bin/busybox.static rd/bin/busybox
+          file rd/bin/busybox
+          install -m 755 linux72/stage1/init rd/init
+          sed -i 's/\r$//' rd/init
+          head -n 1 rd/init
+          (cd rd && find . | cpio -o -H newc --quiet | gzip -9) > stage1.cpio.gz
+          ls -l stage1.cpio.gz
+
+      - name: Claim DTBs
+        # Generates boot-<base>-fan.dtb for each candidate payload base. These bake in the
+        # initramfs address and leave a 1024-entry memory placeholder that loader.c's
+        # claim_mb=N overwrites at insmod time. Regenerate whenever Image/initramfs change.
+        run: |
+          set -e
+          DTB_PATH="out/arch/arm64/boot/dts/qcom/$DTB.dtb"
+          bash linux72/tools/make_claim_dtbs.sh \
+            "$DTB_PATH" out/arch/arm64/boot/Image stage1.cpio.gz claimdtb fan
+          ls -l claimdtb/
+
+      - name: Package
+        run: |
+          set -e
+          mkdir -p result
+          cp out/arch/arm64/boot/Image result/
+          cp "out/arch/arm64/boot/dts/qcom/$DTB.dtb" "result/$DTB.dtb"
+          cp stage1.cpio.gz result/
+          cp -r claimdtb result/claimdtb
+          cp out/.config result/config
+          cp kernel-build.log result/ 2>/dev/null || true
+          {
+            echo "linux_commit=$(cd linux && git rev-parse HEAD)"
+            echo "upstream_ref=$UPSTREAM_REF"
+            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > result/BUILD_INFO
+          (cd result && sha256sum $(find . -type f ! -name SHA256SUMS | sort) > SHA256SUMS)
+          cat result/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kexec72-stage1
+          path: result/
+          if-no-files-found: error
